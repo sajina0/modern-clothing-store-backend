@@ -1,5 +1,5 @@
 const jwt = require('jsonwebtoken');
-const User = require('../models/User');
+const pool = require('../dbconfig');
 
 // Protect routes - verify JWT token
 exports.protect = async (req, res, next) => {
@@ -17,8 +17,9 @@ exports.protect = async (req, res, next) => {
   }
 
   try {
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    req.user = await User.findById(decoded.id);
+    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'defaultsecret');
+    const [rows] = await pool.execute('SELECT id, name, email, role FROM users WHERE id = ? LIMIT 1', [decoded.id]);
+    req.user = rows[0];
 
     if (!req.user) {
       return res.status(401).json({
@@ -52,8 +53,9 @@ exports.authorize = (...roles) => {
 // Verify user owns the resource or is admin
 exports.isOwner = (model) => {
   return async (req, res, next) => {
-    const resource = await model.findById(req.params.id);
-    
+    const [rows] = await pool.execute(`SELECT * FROM ${model.tableName || 'resources'} WHERE id = ? LIMIT 1`, [req.params.id]);
+    const resource = rows[0];
+
     if (!resource) {
       return res.status(404).json({
         success: false,
@@ -61,7 +63,7 @@ exports.isOwner = (model) => {
       });
     }
 
-    if (resource.user.toString() !== req.user.id && req.user.role !== 'admin') {
+    if (resource.user_id !== req.user.id && req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to access this resource'

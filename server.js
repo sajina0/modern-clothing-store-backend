@@ -1,19 +1,38 @@
-require("dotenv").config();
-const express = require("express");
-const connectDB = require("./src/dbConfig");
-const cors = require("cors");
-// const app = express();
-// const PORT = process.env.PORT || 8080;
-
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
 const app = express();
-//Connect to database
-connectDB();
 
-//Middleware
-app.use(cors());
+// Middleware
+app.use(cors({
+  origin: ['http://localhost:5173', 'http://localhost:3000'],
+  credentials: true
+}));
 app.use(express.json());
-// app.use(express.urlencoded({ extended: true }));
+app.use(express.urlencoded({ extended: true }));
 
+// Routes
+const authRoutes = require('./src/routes/authRoutes');
+const adminRoutes = require('./src/routes/adminRoutes');
+const cartRoutes = require('./src/routes/cartRoutes');
+const categoryRoutes = require('./src/routes/categoryRoutes');
+const productRoutes = require('./src/routes/productRoutes');
+const orderRoutes = require('./src/routes/orderRoutes');
+
+app.use('/api/auth', authRoutes);
+app.use('/api/admin', adminRoutes);
+app.use('/api/cart', cartRoutes);
+app.use('/api/categories', categoryRoutes);
+app.use('/api/products', productRoutes);
+app.use('/api/orders', orderRoutes);
+
+// Test route
+app.get('/api/test', (req, res) => {
+  res.json({ message: 'API is working!' });
+});
+
+const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
+  console.log(`✅ Server running on http://localhost:${PORT}`);
+  console.log(`📍 Auth routes: http://localhost:${PORT}/api/auth`);
 });

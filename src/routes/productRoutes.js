@@ -10,8 +10,8 @@ const {
   getFeaturedProducts,
   getRelatedProducts
 } = require('../controllers/productController');
-const { protect, authorize } = require('../middleware/auth');
-const { uploadMultiple, handleUploadError } = require('../middleware/upload');
+const { protect, authorize } = require('../middleware/authMiddleware');
+const { uploadMultiple, handleUploadError } = require('../middleware/uploadMiddleware');
 
 router.route('/')
   .get(getProducts)

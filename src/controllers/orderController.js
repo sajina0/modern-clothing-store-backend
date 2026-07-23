@@ -1,36 +1,103 @@
-const Order = require('../models/Order');
-const Cart = require('../models/Cart');
-const Product = require('../models/Product');
-const User = require('../models/User');
+const pool = require('../dbconfig');
+
+const parseJson = (value) => {
+  if (!value) return [];
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      return [];
+    }
+  }
+  return value;
+};
+
+const formatOrder = (row) => ({
+  id: row.id,
+  user: row.user_id,
+  items: parseJson(row.items),
+  shippingAddress: row.shipping_address,
+  paymentMethod: row.payment_method,
+  subtotal: Number(row.subtotal || 0),
+  shippingCost: Number(row.shipping_cost || 0),
+  tax: Number(row.tax || 0),
+  discount: Number(row.discount || 0),
+  total: Number(row.total || 0),
+  status: row.status,
+  isPaid: Boolean(row.is_paid),
+  paidAt: row.paid_at,
+  isDelivered: Boolean(row.is_delivered),
+  deliveredAt: row.delivered_at,
+  trackingNumber: row.tracking_number,
+  cancelledAt: row.cancelled_at,
+  cancellationReason: row.cancellation_reason,
+  paymentResult: row.payment_result,
+  notes: row.notes,
+  createdAt: row.created_at,
+  updatedAt: row.updated_at
+});
+
+const getCartItems = async (userId) => {
+  const [cartRows] = await pool.execute('SELECT id FROM carts WHERE user_id = ? LIMIT 1', [userId]);
+  const cart = cartRows[0];
+  if (!cart) return [];
+
+  const [rows] = await pool.execute(
+    'SELECT id, product_id, size, color, quantity, price FROM cart_items WHERE cart_id = ? ORDER BY id ASC',
+    [cart.id]
+  );
+  return rows;
+};
+
+const getProductById = async (productId) => {
+  const [rows] = await pool.execute('SELECT id, name, sizes FROM products WHERE id = ? LIMIT 1', [productId]);
+  return rows[0];
+};
+
+const updateProductStock = async (productId, size, quantity, operation) => {
+  const product = await getProductById(productId);
+  if (!product) return;
+
+  const sizes = parseJson(product.sizes);
+  const sizeIndex = sizes.findIndex((entry) => entry.size === size);
+  if (sizeIndex === -1) return;
+
+  if (operation === 'decrease') {
+    sizes[sizeIndex].quantity = Number(sizes[sizeIndex].quantity || 0) - Number(quantity);
+  } else {
+    sizes[sizeIndex].quantity = Number(sizes[sizeIndex].quantity || 0) + Number(quantity);
+  }
+
+  await pool.execute('UPDATE products SET sizes = ? WHERE id = ?', [JSON.stringify(sizes), productId]);
+};
 
 // @desc    Create new order
 // @route   POST /api/orders
 // @access  Private
 exports.createOrder = async (req, res) => {
   try {
-    const {
-      shippingAddress,
-      paymentMethod,
-      notes
-    } = req.body;
+    const { shippingAddress, paymentMethod, notes } = req.body;
+    const cartItems = await getCartItems(req.user.id);
 
-    // Get user's cart
-    const cart = await Cart.findOne({ user: req.user.id })
-      .populate('items.product');
-
-    if (!cart || cart.items.length === 0) {
+    if (!cartItems || cartItems.length === 0) {
       return res.status(400).json({
         success: false,
         message: 'Cart is empty'
       });
     }
 
-    // Check stock availability
-    for (const item of cart.items) {
-      const product = await Product.findById(item.product._id);
-      const sizeStock = product.sizes.find(s => s.size === item.size);
-      
-      if (!sizeStock || sizeStock.quantity < item.quantity) {
+    for (const item of cartItems) {
+      const product = await getProductById(item.product_id);
+      if (!product) {
+        return res.status(400).json({
+          success: false,
+          message: 'One or more products are no longer available'
+        });
+      }
+
+      const sizes = parseJson(product.sizes);
+      const sizeStock = sizes.find((entry) => entry.size === item.size);
+      if (!sizeStock || Number(sizeStock.quantity || 0) < Number(item.quantity || 0)) {
         return res.status(400).json({
           success: false,
           message: `Not enough stock for ${product.name} size ${item.size}`
@@ -38,64 +105,38 @@ exports.createOrder = async (req, res) => {
       }
     }
 
-    // Calculate totals
-    const subtotal = cart.subtotal;
-    const shippingCost = subtotal > 50 ? 0 : 10; // Free shipping over $50
-    const tax = subtotal * 0.08; // 8% tax
-    const total = subtotal + shippingCost + tax - cart.couponDiscount;
+    const subtotal = cartItems.reduce((sum, item) => sum + Number(item.price || 0) * Number(item.quantity || 0), 0);
+    const shippingCost = subtotal > 50 ? 0 : 10;
+    const tax = subtotal * 0.08;
+    const total = subtotal + shippingCost + tax;
 
-    // Create order items
-    const orderItems = cart.items.map(item => ({
-      product: item.product._id,
-      name: item.product.name,
-      price: item.price,
+    const orderItems = cartItems.map((item) => ({
+      productId: item.product_id,
       quantity: item.quantity,
       size: item.size,
       color: item.color,
-      image: item.product.images[0]?.url
+      price: item.price
     }));
 
-    // Create order
-    const order = await Order.create({
-      user: req.user.id,
-      items: orderItems,
-      shippingAddress,
-      paymentMethod,
-      subtotal,
-      shippingCost,
-      tax,
-      discount: cart.couponDiscount,
-      total,
-      notes,
-      isPaid: false
-    });
+    const [result] = await pool.execute(
+      'INSERT INTO orders (user_id, items, shipping_address, payment_method, subtotal, shipping_cost, tax, discount, total, notes, status, is_paid, is_delivered, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())',
+      [req.user.id, JSON.stringify(orderItems), JSON.stringify(shippingAddress), paymentMethod, subtotal, shippingCost, tax, 0, total, notes || null, 'pending', 0, 0]
+    );
 
-    // Update product stock
-    for (const item of cart.items) {
-      const product = await Product.findById(item.product._id);
-      const sizeIndex = product.sizes.findIndex(s => s.size === item.size);
-      if (sizeIndex !== -1) {
-        product.sizes[sizeIndex].quantity -= item.quantity;
-        await product.save();
-      }
-      product.purchaseCount += item.quantity;
-      await product.save();
+    for (const item of cartItems) {
+      await updateProductStock(item.product_id, item.size, item.quantity, 'decrease');
     }
 
-    // Clear cart
-    cart.items = [];
-    cart.couponCode = null;
-    cart.couponDiscount = 0;
-    await cart.save();
+    const [cartRows] = await pool.execute('SELECT id FROM carts WHERE user_id = ? LIMIT 1', [req.user.id]);
+    if (cartRows[0]) {
+      await pool.execute('DELETE FROM cart_items WHERE cart_id = ?', [cartRows[0].id]);
+    }
 
-    // Add order to user's history
-    await User.findByIdAndUpdate(req.user.id, {
-      $push: { orderHistory: order._id }
-    });
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [result.insertId]);
 
     res.status(201).json({
       success: true,
-      data: order
+      data: formatOrder(rows[0])
     });
   } catch (error) {
     res.status(500).json({
@@ -110,12 +151,14 @@ exports.createOrder = async (req, res) => {
 // @access  Private
 exports.getOrders = async (req, res) => {
   try {
-    const orders = await Order.find({ user: req.user.id })
-      .sort({ createdAt: -1 });
+    const [rows] = await pool.execute(
+      'SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC',
+      [req.user.id]
+    );
 
     res.status(200).json({
       success: true,
-      data: orders
+      data: rows.map(formatOrder)
     });
   } catch (error) {
     res.status(500).json({
@@ -130,9 +173,8 @@ exports.getOrders = async (req, res) => {
 // @access  Private
 exports.getOrder = async (req, res) => {
   try {
-    const order = await Order.findById(req.params.id)
-      .populate('user', 'name email phone')
-      .populate('items.product', 'name price images');
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [req.params.id]);
+    const order = rows[0];
 
     if (!order) {
       return res.status(404).json({
@@ -141,8 +183,7 @@ exports.getOrder = async (req, res) => {
       });
     }
 
-    // Check if user owns the order or is admin
-    if (order.user._id.toString() !== req.user.id && req.user.role !== 'admin') {
+    if (Number(order.user_id) !== Number(req.user.id) && req.user.role !== 'admin') {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to view this order'
@@ -151,7 +192,7 @@ exports.getOrder = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      data: order
+      data: formatOrder(order)
     });
   } catch (error) {
     res.status(500).json({
@@ -167,7 +208,8 @@ exports.getOrder = async (req, res) => {
 exports.updateOrderStatus = async (req, res) => {
   try {
     const { status, trackingNumber } = req.body;
-    const order = await Order.findById(req.params.id);
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [req.params.id]);
+    const order = rows[0];
 
     if (!order) {
       return res.status(404).json({
@@ -176,36 +218,39 @@ exports.updateOrderStatus = async (req, res) => {
       });
     }
 
-    // Update status
-    order.status = status;
-    
+    const updates = [];
+    const values = [];
+
+    updates.push('status = ?');
+    values.push(status);
+
     if (trackingNumber) {
-      order.trackingNumber = trackingNumber;
+      updates.push('tracking_number = ?');
+      values.push(trackingNumber);
     }
 
     if (status === 'delivered') {
-      order.isDelivered = true;
-      order.deliveredAt = Date.now();
+      updates.push('is_delivered = ?');
+      values.push(1);
+      updates.push('delivered_at = NOW()');
     }
 
     if (status === 'cancelled') {
-      order.cancelledAt = Date.now();
-      // Restore stock
-      for (const item of order.items) {
-        const product = await Product.findById(item.product);
-        const sizeStock = product.sizes.find(s => s.size === item.size);
-        if (sizeStock) {
-          sizeStock.quantity += item.quantity;
-          await product.save();
-        }
+      updates.push('cancelled_at = NOW()');
+      const items = parseJson(order.items);
+      for (const item of items) {
+        await updateProductStock(item.productId, item.size, item.quantity, 'increase');
       }
     }
 
-    await order.save();
+    values.push(req.params.id);
+    await pool.execute(`UPDATE orders SET ${updates.join(', ')} WHERE id = ?`, values);
+
+    const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [req.params.id]);
 
     res.status(200).json({
       success: true,
-      data: order
+      data: formatOrder(updatedRows[0])
     });
   } catch (error) {
     res.status(500).json({
@@ -221,7 +266,8 @@ exports.updateOrderStatus = async (req, res) => {
 exports.cancelOrder = async (req, res) => {
   try {
     const { cancellationReason } = req.body;
-    const order = await Order.findById(req.params.id);
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [req.params.id]);
+    const order = rows[0];
 
     if (!order) {
       return res.status(404).json({
@@ -230,15 +276,13 @@ exports.cancelOrder = async (req, res) => {
       });
     }
 
-    // Check if user owns the order
-    if (order.user.toString() !== req.user.id) {
+    if (Number(order.user_id) !== Number(req.user.id)) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to cancel this order'
       });
     }
 
-    // Check if order can be cancelled
     if (order.status !== 'pending' && order.status !== 'processing') {
       return res.status(400).json({
         success: false,
@@ -246,26 +290,21 @@ exports.cancelOrder = async (req, res) => {
       });
     }
 
-    // Cancel order
-    order.status = 'cancelled';
-    order.cancelledAt = Date.now();
-    order.cancellationReason = cancellationReason || 'Customer requested cancellation';
-
-    // Restore stock
-    for (const item of order.items) {
-      const product = await Product.findById(item.product);
-      const sizeStock = product.sizes.find(s => s.size === item.size);
-      if (sizeStock) {
-        sizeStock.quantity += item.quantity;
-        await product.save();
-      }
+    const items = parseJson(order.items);
+    for (const item of items) {
+      await updateProductStock(item.productId, item.size, item.quantity, 'increase');
     }
 
-    await order.save();
+    await pool.execute(
+      'UPDATE orders SET status = ?, cancelled_at = NOW(), cancellation_reason = ? WHERE id = ?',
+      ['cancelled', cancellationReason || 'Customer requested cancellation', req.params.id]
+    );
+
+    const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [req.params.id]);
 
     res.status(200).json({
       success: true,
-      data: order
+      data: formatOrder(updatedRows[0])
     });
   } catch (error) {
     res.status(500).json({
@@ -281,7 +320,8 @@ exports.cancelOrder = async (req, res) => {
 exports.processPayment = async (req, res) => {
   try {
     const { paymentResult } = req.body;
-    const order = await Order.findById(req.params.id);
+    const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [req.params.id]);
+    const order = rows[0];
 
     if (!order) {
       return res.status(404).json({
@@ -290,24 +330,23 @@ exports.processPayment = async (req, res) => {
       });
     }
 
-    // Check if user owns the order
-    if (order.user.toString() !== req.user.id) {
+    if (Number(order.user_id) !== Number(req.user.id)) {
       return res.status(403).json({
         success: false,
         message: 'Not authorized to pay for this order'
       });
     }
 
-    // Update payment status
-    order.isPaid = true;
-    order.paidAt = Date.now();
-    order.paymentResult = paymentResult;
+    await pool.execute(
+      'UPDATE orders SET is_paid = ?, paid_at = NOW(), payment_result = ? WHERE id = ?',
+      [1, JSON.stringify(paymentResult), req.params.id]
+    );
 
-    await order.save();
+    const [updatedRows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [req.params.id]);
 
     res.status(200).json({
       success: true,
-      data: order
+      data: formatOrder(updatedRows[0])
     });
   } catch (error) {
     res.status(500).json({

@@ -8,8 +8,8 @@ const {
   deleteCategory,
   getCategoryProducts
 } = require('../controllers/categoryController');
-const { protect, authorize } = require('../middleware/auth');
-const { uploadSingle, handleUploadError } = require('../middleware/upload');
+const { protect, authorize } = require('../middleware/authMiddleware');
+const { uploadSingle, handleUploadError } = require('../middleware/uploadMiddleware');
 
 router.route('/')
   .get(getCategories)

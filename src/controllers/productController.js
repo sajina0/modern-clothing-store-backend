@@ -1,129 +1,219 @@
-const Product = require('../models/Product');
-const Category = require('../models/Category');
-const { cloudinary } = require('../middleware/upload');
+const pool = require('../dbconfig');
 const slugify = require('slugify');
+
+const parseJson = (value, fallback = []) => {
+  if (!value) return fallback;
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value);
+      return parsed || fallback;
+    } catch (error) {
+      return fallback;
+    }
+  }
+  return value;
+};
+
+const serializeJson = (value) => {
+  if (value === undefined || value === null) return null;
+  return JSON.stringify(value);
+};
+
+const formatProduct = (row) => {
+  const images = parseJson(row.images, []);
+  const sizes = parseJson(row.sizes, []);
+  const colors = parseJson(row.colors, []);
+  const dimensions = parseJson(row.dimensions, {});
+  const reviews = parseJson(row.reviews, []);
+  const tags = parseJson(row.tags, []);
+  const features = parseJson(row.features, []);
+
+  const price = Number(row.price || 0);
+  const salePercentage = Number(row.sale_percentage || 0);
+  const discountedPrice = row.is_on_sale && salePercentage > 0 ? price * (1 - salePercentage / 100) : price;
+
+  return {
+    id: row.id,
+    name: row.name,
+    slug: row.slug,
+    description: row.description,
+    price,
+    comparePrice: row.compare_price ? Number(row.compare_price) : null,
+    costPerItem: row.cost_per_item ? Number(row.cost_per_item) : null,
+    category: row.category_id
+      ? {
+          id: row.category_id,
+          name: row.category_name,
+          slug: row.category_slug
+        }
+      : null,
+    brand: row.brand,
+    images,
+    sizes,
+    colors,
+    material: row.material,
+    careInstructions: row.care_instructions || row.careInstructions,
+    weight: row.weight,
+    dimensions,
+    rating: Number(row.rating || 0),
+    numReviews: Number(row.num_reviews || 0),
+    reviews,
+    tags,
+    features,
+    isActive: Boolean(row.is_active),
+    isFeatured: Boolean(row.is_featured),
+    isOnSale: Boolean(row.is_on_sale),
+    salePercentage,
+    views: Number(row.views || 0),
+    purchaseCount: Number(row.purchase_count || 0),
+    discountedPrice,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at
+  };
+};
+
+const buildProductQuery = (reqQuery) => {
+  const {
+    keyword,
+    category,
+    brand,
+    minPrice,
+    maxPrice,
+    size,
+    color,
+    sort,
+    featured,
+    onSale,
+    rating
+  } = reqQuery;
+
+  const whereClauses = ['p.is_active = 1'];
+  const params = [];
+
+  if (keyword) {
+    whereClauses.push('(p.name LIKE ? OR p.description LIKE ?)');
+    params.push(`%${keyword}%`, `%${keyword}%`);
+  }
+
+  if (category) {
+    whereClauses.push('p.category_id = ?');
+    params.push(category);
+  }
+
+  if (brand) {
+    const brands = brand.split(',').map((item) => item.trim()).filter(Boolean);
+    if (brands.length > 0) {
+      whereClauses.push(`p.brand IN (${brands.map(() => '?').join(', ')})`);
+      params.push(...brands);
+    }
+  }
+
+  if (minPrice || maxPrice) {
+    if (minPrice) {
+      whereClauses.push('p.price >= ?');
+      params.push(parseFloat(minPrice));
+    }
+    if (maxPrice) {
+      whereClauses.push('p.price <= ?');
+      params.push(parseFloat(maxPrice));
+    }
+  }
+
+  if (size) {
+    const sizes = size.split(',').map((item) => item.trim()).filter(Boolean);
+    if (sizes.length > 0) {
+      const placeholders = sizes.map(() => '?').join(', ');
+      whereClauses.push(`JSON_CONTAINS(p.sizes, JSON_ARRAY(${placeholders}))`);
+      params.push(...sizes.map((item) => item));
+    }
+  }
+
+  if (color) {
+    const colors = color.split(',').map((item) => item.trim()).filter(Boolean);
+    if (colors.length > 0) {
+      const placeholders = colors.map(() => '?').join(', ');
+      whereClauses.push(`JSON_CONTAINS(p.colors, JSON_ARRAY(${placeholders}))`);
+      params.push(...colors.map((item) => item));
+    }
+  }
+
+  if (featured === 'true') {
+    whereClauses.push('p.is_featured = 1');
+  }
+
+  if (onSale === 'true') {
+    whereClauses.push('p.is_on_sale = 1');
+  }
+
+  if (rating) {
+    whereClauses.push('p.rating >= ?');
+    params.push(parseFloat(rating));
+  }
+
+  let orderBy = 'p.created_at DESC';
+  switch (sort) {
+    case 'price-asc':
+      orderBy = 'p.price ASC';
+      break;
+    case 'price-desc':
+      orderBy = 'p.price DESC';
+      break;
+    case 'rating':
+      orderBy = 'p.rating DESC';
+      break;
+    case 'popular':
+      orderBy = 'p.purchase_count DESC';
+      break;
+    case 'newest':
+    default:
+      orderBy = 'p.created_at DESC';
+  }
+
+  return { whereClauses, params, orderBy };
+};
 
 // @desc    Get all products
 // @route   GET /api/products
 // @access  Public
 exports.getProducts = async (req, res) => {
   try {
-    const {
-      keyword,
-      category,
-      brand,
-      minPrice,
-      maxPrice,
-      size,
-      color,
-      sort,
-      page = 1,
-      limit = 10,
-      featured,
-      onSale,
-      rating
-    } = req.query;
+    const { page = 1, limit = 10 } = req.query;
+    const pageNumber = parseInt(page, 10) || 1;
+    const limitNumber = parseInt(limit, 10) || 10;
+    const offset = (pageNumber - 1) * limitNumber;
+    const { whereClauses, params, orderBy } = buildProductQuery(req.query);
 
-    // Build query
-    const query = { isActive: true };
+    const [rows] = await pool.execute(
+      `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE ${whereClauses.join(' AND ')}
+       ORDER BY ${orderBy}
+       LIMIT ?, ?`,
+      [...params, offset, limitNumber]
+    );
 
-    // Search
-    if (keyword) {
-      query.$text = { $search: keyword };
-    }
+    const [countRows] = await pool.execute(
+      `SELECT COUNT(*) AS total
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE ${whereClauses.join(' AND ')}`,
+      params
+    );
 
-    // Category filter
-    if (category) {
-      query.category = category;
-    }
-
-    // Brand filter
-    if (brand) {
-      query.brand = { $in: brand.split(',') };
-    }
-
-    // Price filter
-    if (minPrice || maxPrice) {
-      query.price = {};
-      if (minPrice) query.price.$gte = parseFloat(minPrice);
-      if (maxPrice) query.price.$lte = parseFloat(maxPrice);
-    }
-
-    // Size filter
-    if (size) {
-      query['sizes.size'] = { $in: size.split(',') };
-      query['sizes.quantity'] = { $gt: 0 };
-    }
-
-    // Color filter
-    if (color) {
-      query['colors.name'] = { $in: color.split(',') };
-    }
-
-    // Featured filter
-    if (featured === 'true') {
-      query.isFeatured = true;
-    }
-
-    // On sale filter
-    if (onSale === 'true') {
-      query.isOnSale = true;
-    }
-
-    // Rating filter
-    if (rating) {
-      query.rating = { $gte: parseFloat(rating) };
-    }
-
-    // Sort options
-    let sortOption = {};
-    switch (sort) {
-      case 'price-asc':
-        sortOption = { price: 1 };
-        break;
-      case 'price-desc':
-        sortOption = { price: -1 };
-        break;
-      case 'rating':
-        sortOption = { rating: -1 };
-        break;
-      case 'newest':
-        sortOption = { createdAt: -1 };
-        break;
-      case 'popular':
-        sortOption = { purchaseCount: -1 };
-        break;
-      default:
-        sortOption = { createdAt: -1 };
-    }
-
-    // Pagination
-    const skip = (parseInt(page) - 1) * parseInt(limit);
-
-    // Execute query
-    const products = await Product.find(query)
-      .populate('category', 'name slug')
-      .sort(sortOption)
-      .skip(skip)
-      .limit(parseInt(limit));
-
-    // Get total count
-    const total = await Product.countDocuments(query);
-
-    // Calculate pagination
-    const totalPages = Math.ceil(total / parseInt(limit));
-    const currentPage = parseInt(page);
+    const total = Number(countRows[0]?.total || 0);
+    const totalPages = Math.ceil(total / limitNumber);
 
     res.status(200).json({
       success: true,
-      data: products,
+      data: rows.map(formatProduct),
       pagination: {
         total,
         totalPages,
-        currentPage,
-        limit: parseInt(limit),
-        hasNext: currentPage < totalPages,
-        hasPrev: currentPage > 1
+        currentPage: pageNumber,
+        limit: limitNumber,
+        hasNext: pageNumber < totalPages,
+        hasPrev: pageNumber > 1
       }
     });
   } catch (error) {
@@ -139,10 +229,17 @@ exports.getProducts = async (req, res) => {
 // @access  Public
 exports.getProduct = async (req, res) => {
   try {
-    const product = await Product.findById(req.params.id)
-      .populate('category', 'name slug')
-      .populate('reviews.user', 'name');
+    await pool.execute('UPDATE products SET views = views + 1 WHERE id = ?', [req.params.id]);
 
+    const [rows] = await pool.execute(
+      `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.id = ? LIMIT 1`,
+      [req.params.id]
+    );
+
+    const product = rows[0];
     if (!product) {
       return res.status(404).json({
         success: false,
@@ -150,13 +247,9 @@ exports.getProduct = async (req, res) => {
       });
     }
 
-    // Increment view count
-    product.views += 1;
-    await product.save();
-
     res.status(200).json({
       success: true,
-      data: product
+      data: formatProduct(product)
     });
   } catch (error) {
     res.status(500).json({
@@ -171,35 +264,78 @@ exports.getProduct = async (req, res) => {
 // @access  Private/Admin
 exports.createProduct = async (req, res) => {
   try {
-    const productData = req.body;
+    const productData = { ...req.body };
+    const categoryId = productData.category || productData.category_id;
 
-    // Check if category exists
-    const category = await Category.findById(productData.category);
-    if (!category) {
+    const [categoryRows] = await pool.execute('SELECT id FROM categories WHERE id = ? LIMIT 1', [categoryId]);
+    if (!categoryRows[0]) {
       return res.status(400).json({
         success: false,
         message: 'Category not found'
       });
     }
 
-    // Handle image uploads
-    if (req.files && req.files.length > 0) {
-      productData.images = req.files.map((file, index) => ({
-        url: file.path,
-        publicId: file.filename,
-        isMain: index === 0
-      }));
-    }
+    const images = req.files && req.files.length > 0
+      ? req.files.map((file, index) => ({
+          url: file.path,
+          publicId: file.filename,
+          isMain: index === 0
+        }))
+      : parseJson(productData.images, []);
 
-    // Generate slug
-    productData.slug = slugify(productData.name, { lower: true });
+    const sizes = productData.sizes ? productData.sizes : [];
+    const colors = productData.colors ? productData.colors : [];
+    const tags = productData.tags ? productData.tags : [];
+    const features = productData.features ? productData.features : [];
 
-    // Create product
-    const product = await Product.create(productData);
+    const [result] = await pool.execute(
+      `INSERT INTO products (
+        name, slug, description, price, compare_price, cost_per_item, category_id, brand,
+        images, sizes, colors, material, care_instructions, weight, dimensions, rating,
+        num_reviews, reviews, tags, features, is_active, is_featured, is_on_sale,
+        sale_percentage, views, purchase_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+      [
+        productData.name,
+        slugify(productData.name, { lower: true }),
+        productData.description || '',
+        productData.price || 0,
+        productData.comparePrice || null,
+        productData.costPerItem || null,
+        categoryId,
+        productData.brand || '',
+        serializeJson(images),
+        serializeJson(sizes),
+        serializeJson(colors),
+        productData.material || null,
+        productData.careInstructions || null,
+        productData.weight || null,
+        serializeJson(productData.dimensions || {}),
+        productData.rating || 0,
+        0,
+        serializeJson([]),
+        serializeJson(tags),
+        serializeJson(features),
+        productData.isActive !== undefined ? (productData.isActive ? 1 : 0) : 1,
+        productData.isFeatured ? 1 : 0,
+        productData.isOnSale ? 1 : 0,
+        productData.salePercentage || 0,
+        0,
+        0
+      ]
+    );
+
+    const [rows] = await pool.execute(
+      `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.id = ? LIMIT 1`,
+      [result.insertId]
+    );
 
     res.status(201).json({
       success: true,
-      data: product
+      data: formatProduct(rows[0])
     });
   } catch (error) {
     res.status(500).json({
@@ -214,7 +350,8 @@ exports.createProduct = async (req, res) => {
 // @access  Private/Admin
 exports.updateProduct = async (req, res) => {
   try {
-    let product = await Product.findById(req.params.id);
+    const [rows] = await pool.execute('SELECT * FROM products WHERE id = ? LIMIT 1', [req.params.id]);
+    const product = rows[0];
 
     if (!product) {
       return res.status(404).json({
@@ -223,35 +360,80 @@ exports.updateProduct = async (req, res) => {
       });
     }
 
-    // Update slug if name changes
+    const updates = [];
+    const values = [];
+
     if (req.body.name && req.body.name !== product.name) {
-      req.body.slug = slugify(req.body.name, { lower: true });
+      updates.push('name = ?');
+      values.push(req.body.name);
+      updates.push('slug = ?');
+      values.push(slugify(req.body.name, { lower: true }));
     }
 
-    // Handle image updates
-    if (req.files && req.files.length > 0) {
-      // Delete old images from Cloudinary
-      for (const image of product.images) {
-        await cloudinary.uploader.destroy(image.publicId);
-      }
+    const fieldMap = {
+      description: 'description',
+      price: 'price',
+      comparePrice: 'compare_price',
+      costPerItem: 'cost_per_item',
+      category: 'category_id',
+      category_id: 'category_id',
+      brand: 'brand',
+      material: 'material',
+      careInstructions: 'care_instructions',
+      weight: 'weight',
+      dimensions: 'dimensions',
+      rating: 'rating',
+      isActive: 'is_active',
+      isFeatured: 'is_featured',
+      isOnSale: 'is_on_sale',
+      salePercentage: 'sale_percentage',
+      purchaseCount: 'purchase_count'
+    };
 
-      // Upload new images
-      req.body.images = req.files.map((file, index) => ({
+    Object.entries(fieldMap).forEach(([inputKey, dbKey]) => {
+      if (req.body[inputKey] !== undefined) {
+        updates.push(`${dbKey} = ?`);
+        values.push(
+          inputKey === 'isActive' || inputKey === 'isFeatured' || inputKey === 'isOnSale'
+            ? req.body[inputKey] ? 1 : 0
+            : inputKey === 'dimensions' || inputKey === 'images' || inputKey === 'sizes' || inputKey === 'colors' || inputKey === 'tags' || inputKey === 'features'
+              ? serializeJson(req.body[inputKey])
+              : req.body[inputKey]
+        );
+      }
+    });
+
+    if (req.files && req.files.length > 0) {
+      const images = req.files.map((file, index) => ({
         url: file.path,
         publicId: file.filename,
         isMain: index === 0
       }));
+      updates.push('images = ?');
+      values.push(serializeJson(images));
     }
 
-    product = await Product.findByIdAndUpdate(
-      req.params.id,
-      req.body,
-      { new: true, runValidators: true }
+    if (updates.length === 0) {
+      return res.status(200).json({
+        success: true,
+        data: formatProduct(product)
+      });
+    }
+
+    values.push(req.params.id);
+    await pool.execute(`UPDATE products SET ${updates.join(', ')} WHERE id = ?`, values);
+
+    const [updatedRows] = await pool.execute(
+      `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.id = ? LIMIT 1`,
+      [req.params.id]
     );
 
     res.status(200).json({
       success: true,
-      data: product
+      data: formatProduct(updatedRows[0])
     });
   } catch (error) {
     res.status(500).json({
@@ -266,21 +448,14 @@ exports.updateProduct = async (req, res) => {
 // @access  Private/Admin
 exports.deleteProduct = async (req, res) => {
   try {
-    const product = await Product.findById(req.params.id);
+    const [result] = await pool.execute('DELETE FROM products WHERE id = ?', [req.params.id]);
 
-    if (!product) {
+    if (result.affectedRows === 0) {
       return res.status(404).json({
         success: false,
         message: 'Product not found'
       });
     }
-
-    // Delete images from Cloudinary
-    for (const image of product.images) {
-      await cloudinary.uploader.destroy(image.publicId);
-    }
-
-    await product.remove();
 
     res.status(200).json({
       success: true,
@@ -300,7 +475,8 @@ exports.deleteProduct = async (req, res) => {
 exports.addReview = async (req, res) => {
   try {
     const { rating, comment } = req.body;
-    const product = await Product.findById(req.params.id);
+    const [rows] = await pool.execute('SELECT * FROM products WHERE id = ? LIMIT 1', [req.params.id]);
+    const product = rows[0];
 
     if (!product) {
       return res.status(404).json({
@@ -309,10 +485,8 @@ exports.addReview = async (req, res) => {
       });
     }
 
-    // Check if user already reviewed
-    const alreadyReviewed = product.reviews.find(
-      review => review.user.toString() === req.user.id
-    );
+    const reviews = parseJson(product.reviews, []);
+    const alreadyReviewed = reviews.some((review) => String(review.user) === String(req.user.id));
 
     if (alreadyReviewed) {
       return res.status(400).json({
@@ -321,7 +495,6 @@ exports.addReview = async (req, res) => {
       });
     }
 
-    // Add review
     const review = {
       user: req.user.id,
       name: req.user.name,
@@ -329,14 +502,13 @@ exports.addReview = async (req, res) => {
       comment
     };
 
-    product.reviews.push(review);
+    reviews.push(review);
+    const averageRating = reviews.reduce((acc, item) => acc + Number(item.rating || 0), 0) / reviews.length;
 
-    // Update rating
-    product.numReviews = product.reviews.length;
-    product.rating = product.reviews.reduce((acc, item) => 
-      acc + item.rating, 0) / product.reviews.length;
-
-    await product.save();
+    await pool.execute(
+      'UPDATE products SET reviews = ?, num_reviews = ?, rating = ? WHERE id = ?',
+      [serializeJson(reviews), reviews.length, averageRating, req.params.id]
+    );
 
     res.status(201).json({
       success: true,
@@ -355,17 +527,18 @@ exports.addReview = async (req, res) => {
 // @access  Public
 exports.getFeaturedProducts = async (req, res) => {
   try {
-    const products = await Product.find({
-      isFeatured: true,
-      isActive: true
-    })
-    .populate('category', 'name slug')
-    .limit(8)
-    .sort({ createdAt: -1 });
+    const [rows] = await pool.execute(
+      `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.is_featured = 1 AND p.is_active = 1
+       ORDER BY p.created_at DESC
+       LIMIT 8`
+    );
 
     res.status(200).json({
       success: true,
-      data: products
+      data: rows.map(formatProduct)
     });
   } catch (error) {
     res.status(500).json({
@@ -380,27 +553,19 @@ exports.getFeaturedProducts = async (req, res) => {
 // @access  Public
 exports.getRelatedProducts = async (req, res) => {
   try {
-    const product = await Product.findById(req.params.id);
-
-    if (!product) {
-      return res.status(404).json({
-        success: false,
-        message: 'Product not found'
-      });
-    }
-
-    const related = await Product.find({
-      category: product.category,
-      _id: { $ne: product._id },
-      isActive: true
-    })
-    .populate('category', 'name slug')
-    .limit(4)
-    .sort({ rating: -1 });
+    const [rows] = await pool.execute(
+      `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
+       FROM products p
+       LEFT JOIN categories c ON c.id = p.category_id
+       WHERE p.category_id = (SELECT category_id FROM products WHERE id = ?) AND p.id <> ? AND p.is_active = 1
+       ORDER BY p.rating DESC, p.created_at DESC
+       LIMIT 4`,
+      [req.params.id, req.params.id]
+    );
 
     res.status(200).json({
       success: true,
-      data: related
+      data: rows.map(formatProduct)
     });
   } catch (error) {
     res.status(500).json({

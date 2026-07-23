@@ -8,7 +8,7 @@ const {
   cancelOrder,
   processPayment
 } = require('../controllers/orderController');
-const { protect, authorize } = require('../middleware/auth');
+const { protect, authorize } = require('../middleware/authMiddleware');
 
 router.use(protect); // All order routes are protected
 

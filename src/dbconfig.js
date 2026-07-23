@@ -1,18 +1,27 @@
-const mongoose = require('mongoose');
-const dns = require('dns');
+// config/db.js
+const mysql = require('mysql2/promise'); // ✅ Add /promise
+require('dotenv').config();
 
+// Create connection pool with promises
+const db = mysql.createPool({
+  host: process.env.DB_HOST || 'localhost',
+  user: process.env.DB_USER || 'root',
+  password: process.env.DB_PASSWORD || '123',
+  database: process.env.DB_NAME || 'modern_cloth_store',
+  waitForConnections: true,
+  connectionLimit: 10,
+  queueLimit: 0
+});
 
-
-dns.setServers(["8.8.8.8", "8.8.4.4"]);
- const connectDB = async () => {
+// Test connection
+(async () => {
   try {
-   const conn = await mongoose.connect(process.env.MONGO_URI);
+    const connection = await db.getConnection();
+    console.log('✅ Connected to MySQL database');
+    connection.release();
+  } catch (err) {
+    console.error('❌ Database connection failed:', err.message);
+  }
+})();
 
-   console.log(`MongoDB Connected: ${conn.connection.host}`);
-  } catch (error) {
-    console.error("Database connection failed:", error.message)
-    process.exit(1);
-    }
-};
-
-module.exports = connectDB;
+module.exports = db;
