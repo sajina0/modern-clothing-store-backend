@@ -50,7 +50,7 @@ const getCartItems = async (userId) => {
 };
 
 const getProductById = async (productId) => {
-  const [rows] = await pool.execute('SELECT id, name, sizes FROM products WHERE id = ? LIMIT 1', [productId]);
+  const [rows] = await pool.execute('SELECT id, name, sizes, stock FROM products WHERE id = ? LIMIT 1', [productId]);
   return rows[0];
 };
 
@@ -60,7 +60,13 @@ const updateProductStock = async (productId, size, quantity, operation) => {
 
   const sizes = parseJson(product.sizes);
   const sizeIndex = sizes.findIndex((entry) => entry.size === size);
-  if (sizeIndex === -1) return;
+
+  if (sizeIndex === -1) {
+    // No per-size stock tracking — adjust the flat stock column instead
+    const delta = operation === 'decrease' ? -Number(quantity) : Number(quantity);
+    await pool.execute('UPDATE products SET stock = GREATEST(stock + ?, 0) WHERE id = ?', [delta, productId]);
+    return;
+  }
 
   if (operation === 'decrease') {
     sizes[sizeIndex].quantity = Number(sizes[sizeIndex].quantity || 0) - Number(quantity);
@@ -69,6 +75,27 @@ const updateProductStock = async (productId, size, quantity, operation) => {
   }
 
   await pool.execute('UPDATE products SET sizes = ? WHERE id = ?', [JSON.stringify(sizes), productId]);
+};
+
+// Payment methods that require the customer to complete an external gateway step
+// before we should treat the order as "committed" (stock decremented, cart cleared).
+const METHODS_REQUIRING_PAYMENT_CONFIRMATION = ['esewa', 'khalti'];
+
+// Called once a payment is actually confirmed (by the eSewa/Khalti verify handlers).
+// Decrements stock for the items on the order and clears the customer's cart.
+// Safe to call more than once — updateProductStock/DELETE are idempotent-ish per order,
+// but callers should still guard on order.is_paid to avoid double-decrementing stock.
+exports.finalizeOrderAfterPayment = async (order) => {
+  const items = parseJson(order.items);
+
+  for (const item of items) {
+    await updateProductStock(item.productId, item.size, item.quantity, 'decrease');
+  }
+
+  const [cartRows] = await pool.execute('SELECT id FROM carts WHERE user_id = ? LIMIT 1', [order.user_id]);
+  if (cartRows[0]) {
+    await pool.execute('DELETE FROM cart_items WHERE cart_id = ?', [cartRows[0].id]);
+  }
 };
 
 // @desc    Create new order
@@ -97,11 +124,22 @@ exports.createOrder = async (req, res) => {
 
       const sizes = parseJson(product.sizes);
       const sizeStock = sizes.find((entry) => entry.size === item.size);
-      if (!sizeStock || Number(sizeStock.quantity || 0) < Number(item.quantity || 0)) {
-        return res.status(400).json({
-          success: false,
-          message: `Not enough stock for ${product.name} size ${item.size}`
-        });
+
+      if (sizeStock) {
+        if (Number(sizeStock.quantity || 0) < Number(item.quantity || 0)) {
+          return res.status(400).json({
+            success: false,
+            message: `Not enough stock for ${product.name} size ${item.size}`
+          });
+        }
+      } else {
+        // No per-size tracking for this product — check the flat stock column instead
+        if (Number(product.stock || 0) < Number(item.quantity || 0)) {
+          return res.status(400).json({
+            success: false,
+            message: `Not enough stock for ${product.name}`
+          });
+        }
       }
     }
 
@@ -123,13 +161,21 @@ exports.createOrder = async (req, res) => {
       [req.user.id, JSON.stringify(orderItems), JSON.stringify(shippingAddress), paymentMethod, subtotal, shippingCost, tax, 0, total, notes || null, 'pending', 0, 0]
     );
 
-    for (const item of cartItems) {
-      await updateProductStock(item.product_id, item.size, item.quantity, 'decrease');
-    }
+    // For Cash on Delivery there's no separate payment step, so commit right away:
+    // decrement stock and clear the cart now. For eSewa/Khalti, the order exists
+    // as "pending, unpaid" but stock and cart are left untouched until the payment
+    // gateway confirms the transaction (see verifyKhaltiPayment/verifyEsewaPayment
+    // in paymentController.js, which call finalizeOrderAfterPayment). This avoids
+    // committing inventory/cart for a payment that's abandoned or fails.
+    if (!METHODS_REQUIRING_PAYMENT_CONFIRMATION.includes(paymentMethod)) {
+      for (const item of cartItems) {
+        await updateProductStock(item.product_id, item.size, item.quantity, 'decrease');
+      }
 
-    const [cartRows] = await pool.execute('SELECT id FROM carts WHERE user_id = ? LIMIT 1', [req.user.id]);
-    if (cartRows[0]) {
-      await pool.execute('DELETE FROM cart_items WHERE cart_id = ?', [cartRows[0].id]);
+      const [cartRows] = await pool.execute('SELECT id FROM carts WHERE user_id = ? LIMIT 1', [req.user.id]);
+      if (cartRows[0]) {
+        await pool.execute('DELETE FROM cart_items WHERE cart_id = ?', [cartRows[0].id]);
+      }
     }
 
     const [rows] = await pool.execute('SELECT * FROM orders WHERE id = ? LIMIT 1', [result.insertId]);

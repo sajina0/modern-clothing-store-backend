@@ -105,7 +105,7 @@ exports.addToCart = async (req, res) => {
     const { productId, size, color, quantity = 1 } = req.body;
 
     const [productRows] = await pool.execute(
-      'SELECT id, name, price, discounted_price, stock, sizes FROM products WHERE id = ?',
+      'SELECT id, name, price, is_on_sale, sale_percentage, stock, sizes FROM products WHERE id = ?',
       [productId]
     );
     const product = productRows[0];
@@ -132,6 +132,12 @@ exports.addToCart = async (req, res) => {
 
     const cartId = await getOrCreateCart(req.user.id);
 
+    const price = Number(product.price || 0);
+    const salePercentage = Number(product.sale_percentage || 0);
+    const effectivePrice = product.is_on_sale && salePercentage > 0
+      ? Number((price * (1 - salePercentage / 100)).toFixed(2))
+      : price;
+
     const [existingRows] = await pool.execute(
       'SELECT id, quantity FROM cart_items WHERE cart_id = ? AND product_id = ? AND size = ? AND color = ? LIMIT 1',
       [cartId, productId, size, color]
@@ -150,7 +156,7 @@ exports.addToCart = async (req, res) => {
     } else {
       await pool.execute(
         'INSERT INTO cart_items (cart_id, product_id, size, color, quantity, price) VALUES (?, ?, ?, ?, ?, ?)',
-        [cartId, productId, size, color, quantity, product.discounted_price || product.price]
+        [cartId, productId, size, color, quantity, effectivePrice]
       );
     }
 

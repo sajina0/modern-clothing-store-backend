@@ -28,6 +28,8 @@ const formatUser = (row) => ({
 const formatOrder = (row) => ({
   id: row.id,
   userId: row.user_id,
+  customerName: row.customer_name || null,
+  customerEmail: row.customer_email || null,
   items: parseJson(row.items, []),
   shippingAddress: parseJson(row.shipping_address, {}),
   paymentMethod: row.payment_method,
@@ -128,7 +130,12 @@ exports.deleteUser = async (req, res) => {
 
 exports.getAllOrders = async (req, res) => {
   try {
-    const [rows] = await pool.execute('SELECT * FROM orders ORDER BY created_at DESC');
+    const [rows] = await pool.execute(
+      `SELECT o.*, u.name AS customer_name, u.email AS customer_email
+       FROM orders o
+       LEFT JOIN users u ON u.id = o.user_id
+       ORDER BY o.created_at DESC`
+    );
     res.status(200).json({ success: true, data: rows.map(formatOrder) });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });

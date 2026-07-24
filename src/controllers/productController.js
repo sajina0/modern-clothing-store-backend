@@ -66,6 +66,7 @@ const formatProduct = (row) => {
     salePercentage,
     views: Number(row.views || 0),
     purchaseCount: Number(row.purchase_count || 0),
+    stock: Number(row.stock || 0),
     discountedPrice,
     createdAt: row.created_at,
     updatedAt: row.updated_at
@@ -277,7 +278,7 @@ exports.createProduct = async (req, res) => {
 
     const images = req.files && req.files.length > 0
       ? req.files.map((file, index) => ({
-          url: file.path,
+          url: `/uploads/${file.filename}`,
           publicId: file.filename,
           isMain: index === 0
         }))
@@ -293,8 +294,8 @@ exports.createProduct = async (req, res) => {
         name, slug, description, price, compare_price, cost_per_item, category_id, brand,
         images, sizes, colors, material, care_instructions, weight, dimensions, rating,
         num_reviews, reviews, tags, features, is_active, is_featured, is_on_sale,
-        sale_percentage, views, purchase_count, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+        sale_percentage, views, purchase_count, stock, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
       [
         productData.name,
         slugify(productData.name, { lower: true }),
@@ -307,7 +308,7 @@ exports.createProduct = async (req, res) => {
         serializeJson(images),
         serializeJson(sizes),
         serializeJson(colors),
-        productData.material || null,
+        productData.material || '',
         productData.careInstructions || null,
         productData.weight || null,
         serializeJson(productData.dimensions || {}),
@@ -321,7 +322,8 @@ exports.createProduct = async (req, res) => {
         productData.isOnSale ? 1 : 0,
         productData.salePercentage || 0,
         0,
-        0
+        0,
+        productData.stock || 0
       ]
     );
 
@@ -387,7 +389,8 @@ exports.updateProduct = async (req, res) => {
       isFeatured: 'is_featured',
       isOnSale: 'is_on_sale',
       salePercentage: 'sale_percentage',
-      purchaseCount: 'purchase_count'
+      purchaseCount: 'purchase_count',
+      stock: 'stock'
     };
 
     Object.entries(fieldMap).forEach(([inputKey, dbKey]) => {
@@ -405,7 +408,7 @@ exports.updateProduct = async (req, res) => {
 
     if (req.files && req.files.length > 0) {
       const images = req.files.map((file, index) => ({
-        url: file.path,
+        url: `/uploads/${file.filename}`,
         publicId: file.filename,
         isMain: index === 0
       }));

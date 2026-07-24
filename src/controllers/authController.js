@@ -1,124 +1,162 @@
-// controllers/authController.js
-const { validationResult } = require('express-validator');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const db = require('../dbconfig');
 
-// ✅ Register handler
-exports.register = async (req, res) => {
+// LOGIN
+const login = async (req, res) => {
+  const { email, password } = req.body;
+
+  if (!email || !password) {
+    return res.status(400).json({ message: 'Email and password are required' });
+  }
+
   try {
-    // Check validation errors
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ errors: errors.array() });
+    const [rows] = await db.execute(
+      'SELECT id, name, email, password, role FROM users WHERE email = ?',
+      [email]
+    );
+
+    if (rows.length === 0) {
+      return res.status(401).json({ message: 'Invalid email or password' });
     }
 
-    const { name, email, password } = req.body;
-    console.log('📝 Register request:', { name, email });
+    const user = rows[0];
+    const isMatch = await bcrypt.compare(password, user.password);
+    if (!isMatch) {
+      return res.status(401).json({ message: 'Invalid email or password' });
+    }
 
-    // For now, return success (you'll add database later)
+    const token = jwt.sign(
+      { id: user.id, email: user.email, role: user.role },
+      process.env.JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
+    res.json({
+      success: true,
+      token,
+      user: {
+        id: user.id,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+      },
+    });
+  } catch (err) {
+    console.error('Login error:', err);
+    res.status(500).json({ message: 'Server error during login' });
+  }
+};
+
+// REGISTER
+const register = async (req, res) => {
+  const { name, email, password, phone, address } = req.body;
+
+  if (!name || !email || !password) {
+    return res.status(400).json({ message: 'Name, email, and password are required' });
+  }
+
+  try {
+    const [existing] = await db.execute('SELECT id FROM users WHERE email = ?', [email]);
+    if (existing.length > 0) {
+      return res.status(400).json({ message: 'Email already registered' });
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 10);
+
+    const [result] = await db.execute(
+      'INSERT INTO users (name, email, password, phone, address) VALUES (?, ?, ?, ?, ?)',
+      [name, email, hashedPassword, phone || null, address || null]
+    );
+
+    const token = jwt.sign(
+      { id: result.insertId, email, role: 'user' },
+      process.env.JWT_SECRET,
+      { expiresIn: '7d' }
+    );
+
     res.status(201).json({
       success: true,
-      token: 'test-token-123',
+      token,
       user: {
-        id: 1,
+        id: result.insertId,
         name,
-        email
-      }
+        email,
+        phone: phone || null,
+        address: address || null,
+        role: 'user',
+      },
     });
-  } catch (error) {
-    console.error('Registration error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error'
-    });
+  } catch (err) {
+    console.error('Register error:', err);
+    res.status(500).json({ message: 'Server error during registration' });
   }
 };
 
-// ✅ Login handler
-exports.login = async (req, res) => {
+// GET LOGGED-IN USER
+const getMe = async (req, res) => {
   try {
-    const errors = validationResult(req);
-    if (!errors.isEmpty()) {
-      return res.status(400).json({ errors: errors.array() });
+    const [rows] = await db.execute(
+      'SELECT id, name, email, phone, role, address FROM users WHERE id = ?',
+      [req.user.id]
+    );
+
+    if (rows.length === 0) {
+      return res.status(404).json({ message: 'User not found' });
     }
 
-    const { email, password } = req.body;
-    console.log('🔑 Login request:', { email });
-
-    res.json({
-      success: true,
-      token: 'test-token-456',
-      user: {
-        id: 1,
-        name: 'Test User',
-        email
-      }
-    });
-  } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error'
-    });
+    res.json({ success: true, user: rows[0] });
+  } catch (err) {
+    console.error('GetMe error:', err);
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
-// ✅ Get Me handler
-exports.getMe = async (req, res) => {
+// UPDATE PROFILE
+const updateProfile = async (req, res) => {
+  const { name, phone, address } = req.body;
+
   try {
-    res.json({
-      success: true,
-      user: {
-        id: req.user.id || 1,
-        name: 'Test User',
-        email: 'test@example.com'
-      }
-    });
-  } catch (error) {
-    console.error('Get me error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error'
-    });
+    await db.execute(
+      'UPDATE users SET name = ?, phone = ?, address = ? WHERE id = ?',
+      [name, phone, address, req.user.id]
+    );
+
+    res.json({ success: true, message: 'Profile updated successfully' });
+  } catch (err) {
+    console.error('UpdateProfile error:', err);
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
-// ✅ Update Profile handler
-exports.updateProfile = async (req, res) => {
+// CHANGE PASSWORD
+const changePassword = async (req, res) => {
+  const { currentPassword, newPassword } = req.body;
+
   try {
-    const { name, email } = req.body;
-    res.json({
-      success: true,
-      message: 'Profile updated successfully',
-      user: { id: req.user.id, name, email }
-    });
-  } catch (error) {
-    console.error('Update profile error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error'
-    });
+    const [rows] = await db.execute('SELECT password FROM users WHERE id = ?', [req.user.id]);
+    if (rows.length === 0) {
+      return res.status(404).json({ message: 'User not found' });
+    }
+
+    const isMatch = await bcrypt.compare(currentPassword, rows[0].password);
+    if (!isMatch) {
+      return res.status(401).json({ message: 'Current password is incorrect' });
+    }
+
+    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    await db.execute('UPDATE users SET password = ? WHERE id = ?', [hashedPassword, req.user.id]);
+
+    res.json({ success: true, message: 'Password changed successfully' });
+  } catch (err) {
+    console.error('ChangePassword error:', err);
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
-// ✅ Change Password handler
-exports.changePassword = async (req, res) => {
-  try {
-    res.json({
-      success: true,
-      message: 'Password changed successfully'
-    });
-  } catch (error) {
-    console.error('Change password error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error'
-    });
-  }
+// LOGOUT
+const logout = async (req, res) => {
+  res.json({ success: true, message: 'Logged out successfully' });
 };
 
-// ✅ Logout handler
-exports.logout = async (req, res) => {
-  res.json({
-    success: true,
-    message: 'Logged out successfully'
-  });
-};
+module.exports = { login, register, getMe, updateProfile, changePassword, logout };
