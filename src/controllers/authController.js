@@ -50,7 +50,7 @@ const login = async (req, res) => {
 
 // REGISTER
 const register = async (req, res) => {
-  const { name, email, password, phone, address } = req.body;
+  const { name, email, password, phone, address, adminCode } = req.body;
 
   if (!name || !email || !password) {
     return res.status(400).json({ message: 'Name, email, and password are required' });
@@ -62,15 +62,24 @@ const register = async (req, res) => {
       return res.status(400).json({ message: 'Email already registered' });
     }
 
+    // Admin accounts can only be created by someone who knows the secret
+    // invite code (set in .env as ADMIN_SIGNUP_CODE). Everyone else — no
+    // matter what they submit — becomes a regular 'user'. This code is never
+    // returned to the client, so it can't be discovered by inspecting responses.
+    const role =
+      adminCode && process.env.ADMIN_SIGNUP_CODE && adminCode === process.env.ADMIN_SIGNUP_CODE
+        ? 'admin'
+        : 'user';
+
     const hashedPassword = await bcrypt.hash(password, 10);
 
     const [result] = await db.execute(
-      'INSERT INTO users (name, email, password, phone, address) VALUES (?, ?, ?, ?, ?)',
-      [name, email, hashedPassword, phone || null, address || null]
+      'INSERT INTO users (name, email, password, phone, address, role) VALUES (?, ?, ?, ?, ?, ?)',
+      [name, email, hashedPassword, phone || null, address || null, role]
     );
 
     const token = jwt.sign(
-      { id: result.insertId, email, role: 'user' },
+      { id: result.insertId, email, role },
       process.env.JWT_SECRET,
       { expiresIn: '7d' }
     );
@@ -84,7 +93,7 @@ const register = async (req, res) => {
         email,
         phone: phone || null,
         address: address || null,
-        role: 'user',
+        role,
       },
     });
   } catch (err) {

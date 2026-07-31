@@ -105,12 +105,12 @@ exports.addToCart = async (req, res) => {
     const { productId, size, color, quantity = 1 } = req.body;
 
     const [productRows] = await pool.execute(
-      'SELECT id, name, price, is_on_sale, sale_percentage, stock, sizes FROM products WHERE id = ?',
+      'SELECT id, name, price, is_on_sale, sale_percentage, stock, sizes, is_active, is_deleted FROM products WHERE id = ?',
       [productId]
     );
     const product = productRows[0];
 
-    if (!product) {
+    if (!product || product.is_deleted || !product.is_active) {
       return res.status(404).json({
         success: false,
         message: 'Product not found'

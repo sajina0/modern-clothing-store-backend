@@ -48,7 +48,7 @@ const formatOrder = (row) => ({
 exports.getStats = async (req, res) => {
   try {
     const [userRows] = await pool.execute('SELECT COUNT(*) AS total FROM users');
-    const [productRows] = await pool.execute('SELECT COUNT(*) AS total FROM products');
+    const [productRows] = await pool.execute('SELECT COUNT(*) AS total FROM products WHERE is_deleted = 0');
     const [orderRows] = await pool.execute('SELECT COUNT(*) AS total FROM orders');
     const [revenueRows] = await pool.execute('SELECT COALESCE(SUM(total), 0) AS total FROM orders');
 
@@ -102,9 +102,19 @@ exports.getUser = async (req, res) => {
 exports.updateUserRole = async (req, res) => {
   try {
     const { role } = req.body;
+    const allowedRoles = ['user', 'admin'];
+    if (!allowedRoles.includes(role)) {
+      return res.status(400).json({ success: false, message: `Role must be one of: ${allowedRoles.join(', ')}` });
+    }
+
     const [rows] = await pool.execute('SELECT id FROM users WHERE id = ? LIMIT 1', [req.params.id]);
     if (!rows[0]) {
       return res.status(404).json({ success: false, message: 'User not found' });
+    }
+
+    // Don't let an admin accidentally lock themselves out by demoting their own account.
+    if (Number(req.params.id) === Number(req.user.id) && role !== 'admin') {
+      return res.status(400).json({ success: false, message: "You can't remove your own admin role" });
     }
 
     await pool.execute('UPDATE users SET role = ? WHERE id = ?', [role, req.params.id]);

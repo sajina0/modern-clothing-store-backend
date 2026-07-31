@@ -61,6 +61,8 @@ const formatProduct = (row) => {
     tags,
     features,
     isActive: Boolean(row.is_active),
+    isDeleted: Boolean(row.is_deleted),
+    deletedAt: row.deleted_at || null,
     isFeatured: Boolean(row.is_featured),
     isOnSale: Boolean(row.is_on_sale),
     salePercentage,
@@ -88,7 +90,7 @@ const buildProductQuery = (reqQuery) => {
     rating
   } = reqQuery;
 
-  const whereClauses = ['p.is_active = 1'];
+  const whereClauses = ['p.is_active = 1', 'p.is_deleted = 0'];
   const params = [];
 
   if (keyword) {
@@ -362,6 +364,13 @@ exports.updateProduct = async (req, res) => {
       });
     }
 
+    if (product.is_deleted) {
+      return res.status(400).json({
+        success: false,
+        message: 'This product has been deleted and can no longer be edited'
+      });
+    }
+
     const updates = [];
     const values = [];
 
@@ -451,17 +460,43 @@ exports.updateProduct = async (req, res) => {
 // @access  Private/Admin
 exports.deleteProduct = async (req, res) => {
   try {
-    const [result] = await pool.execute('DELETE FROM products WHERE id = ?', [req.params.id]);
-
-    if (result.affectedRows === 0) {
+    const [rows] = await pool.execute('SELECT id FROM products WHERE id = ? LIMIT 1', [req.params.id]);
+    if (!rows[0]) {
       return res.status(404).json({
         success: false,
         message: 'Product not found'
       });
     }
 
+    // A product that appears in at least one order (i.e. it has been purchased)
+    // can't be hard-deleted, otherwise that order's history would lose the
+    // product it points to. Instead we soft-delete it: hide it from the
+    // storefront/admin list but keep the row so past orders still resolve it.
+    const [purchaseRows] = await pool.execute(
+      `SELECT COUNT(*) AS count FROM orders
+       WHERE JSON_CONTAINS(JSON_EXTRACT(items, '$[*].productId'), CAST(? AS JSON))`,
+      [String(req.params.id)]
+    );
+    const hasBeenPurchased = Number(purchaseRows[0]?.count || 0) > 0;
+
+    if (hasBeenPurchased) {
+      await pool.execute(
+        'UPDATE products SET is_deleted = 1, is_active = 0, deleted_at = NOW() WHERE id = ?',
+        [req.params.id]
+      );
+
+      return res.status(200).json({
+        success: true,
+        softDeleted: true,
+        message: 'This product has been purchased by customers, so it was hidden from the store instead of being permanently deleted (it will still show up in existing orders).'
+      });
+    }
+
+    await pool.execute('DELETE FROM products WHERE id = ?', [req.params.id]);
+
     res.status(200).json({
       success: true,
+      softDeleted: false,
       message: 'Product deleted successfully'
     });
   } catch (error) {
@@ -534,7 +569,7 @@ exports.getFeaturedProducts = async (req, res) => {
       `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
-       WHERE p.is_featured = 1 AND p.is_active = 1
+       WHERE p.is_featured = 1 AND p.is_active = 1 AND p.is_deleted = 0
        ORDER BY p.created_at DESC
        LIMIT 8`
     );
@@ -560,7 +595,7 @@ exports.getRelatedProducts = async (req, res) => {
       `SELECT p.*, c.id AS category_id, c.name AS category_name, c.slug AS category_slug
        FROM products p
        LEFT JOIN categories c ON c.id = p.category_id
-       WHERE p.category_id = (SELECT category_id FROM products WHERE id = ?) AND p.id <> ? AND p.is_active = 1
+       WHERE p.category_id = (SELECT category_id FROM products WHERE id = ?) AND p.id <> ? AND p.is_active = 1 AND p.is_deleted = 0
        ORDER BY p.rating DESC, p.created_at DESC
        LIMIT 4`,
       [req.params.id, req.params.id]

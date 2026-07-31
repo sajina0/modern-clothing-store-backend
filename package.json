@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "bulid" :"tsc -b && vite bulid",
     "dev": "nodemon server.js"
   },
   "keywords": [],

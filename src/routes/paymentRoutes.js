@@ -1,19 +1,24 @@
 const express = require('express');
 const router = express.Router();
+
 const {
   initiateKhaltiPayment,
   verifyKhaltiPayment,
-  initiateEsewaPayment,
-  verifyEsewaPayment,
 } = require('../controllers/paymentController');
+
 const { protect } = require('../middleware/authMiddleware');
 
+// Protect all payment routes
 router.use(protect);
 
-router.post('/khalti/initiate', initiateKhaltiPayment);
-router.post('/khalti/verify', verifyKhaltiPayment);
+// ==========================
+// Khalti Payment Routes
+// ==========================
 
-router.post('/esewa/initiate', initiateEsewaPayment);
-router.post('/esewa/verify', verifyEsewaPayment);
+// Initiate Khalti Payment
+router.post('/khalti/initiate', initiateKhaltiPayment);
+
+// Verify Khalti Payment
+router.post('/khalti/verify', verifyKhaltiPayment);
 
 module.exports = router;
